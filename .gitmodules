@@ -1,6 +1,7 @@
 [submodule "Submodules/LibTorrent-Swift"]
 	path = Submodules/LibTorrent-Swift
-	url = https://github.com/XITRIX/LibTorrent-Swift.git
+	url = https://github.com/dinakartumu/LibTorrent-Swift.git
+	branch = itorrent-fixes
 [submodule "Submodules/MVVMFoundation"]
 	path = Submodules/MVVMFoundation
 	url = https://github.com/XITRIX/MVVMFoundation.git
