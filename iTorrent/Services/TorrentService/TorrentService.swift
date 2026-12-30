@@ -9,6 +9,9 @@ import Combine
 @preconcurrency import LibTorrent
 import MvvmFoundation
 import UIKit
+#if canImport(FirebaseCrashlytics)
+import FirebaseCrashlytics
+#endif
 
 extension TorrentService {
     struct TorrentUpdateModel {
@@ -17,7 +20,7 @@ extension TorrentService {
     }
 }
 
-class TorrentService: @unchecked Sendable {
+class TorrentService: @unchecked Sendable, ObservableObject {
     @Published var torrents: [TorrentHashes: TorrentHandle] = [:]
     var updateNotifier = PassthroughSubject<TorrentUpdateModel, Never>()
 
@@ -26,16 +29,29 @@ class TorrentService: @unchecked Sendable {
 
     init() { setup() }
 
+    #if os(tvOS)
+    static let downloadPath: URL = try! FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    #else
     static let downloadPath: URL = try! FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-    static let torrentPath: URL = downloadPath.appending(path: "config")
-    static let fastResumePath: URL = downloadPath.appending(path: "config")
-    static let metadataPath: URL = downloadPath.appending(path: "config")
+    #endif
+    private static let configurationPath: URL = {
+        try! FileManager.default
+            .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appending(path: "config")
+    }()
+    private static let preparedConfigurationPath = TorrentMigration.prepareConfiguration(
+        legacyURL: downloadPath.appending(path: "config"),
+        destinationURL: configurationPath
+    )
+    static let torrentPath: URL = preparedConfigurationPath
+    static let fastResumePath: URL = preparedConfigurationPath
+    static let metadataPath: URL = preparedConfigurationPath
 
     private lazy var session: Session = {
         configureOpenSSLCerts()
         var settings = Session.Settings()
         print("Working directory: \(Self.downloadPath.path())")
-        return .init(Self.downloadPath.path(), torrentsPath: Self.torrentPath.path(), fastResumePath: Self.fastResumePath.path(), settings: .fromPreferences(with: []), storages: PreferencesStorage.shared.storageScopes)
+        return .init(Self.downloadPath, torrentsPath: Self.torrentPath, fastResumePath: Self.fastResumePath, settings: .fromPreferences(with: []), storages: PreferencesStorage.shared.storageScopes)
     }()
 
     private let disposeBag = DisposeBag()
@@ -86,17 +102,22 @@ extension TorrentService {
         handles.forEach { $0.reload() }
         return true
     }
+
+    fileprivate func autoAddTrackers(to torrent: TorrentHandle) {
+        if preferences.isTrackersAutoaddingEnabled {
+            trackersListService.importTrackers(to: torrent)
+        }
+    }
 }
 
 // MARK: - SessionDelegate
 extension TorrentService: SessionDelegate {
     func torrentManager(_ manager: Session, didAddTorrent torrent: TorrentHandle) {
-        torrent.prepareToAdd(into: self)
-        torrents[torrent.snapshot.infoHashes] = torrent
+        let snapshot = torrent.prepareToAdd(into: self)
+        torrents[snapshot.infoHashes] = torrent
 
-        // Add trackers from torrent list service if needed
-        if preferences.isTrackersAutoaddingEnabled {
-            trackersListService.addAllTrackers(to: torrent)
+        if snapshot.hasMetadata {
+            autoAddTrackers(to: torrent)
         }
     }
 
@@ -112,7 +133,13 @@ extension TorrentService: SessionDelegate {
         torrent.__unthrottledUpdatePublisher.send()
     }
 
-    func torrentManager(_ manager: Session, didErrorOccur error: Error) { /* Not implemented yet */ }
+    func torrentManager(_ manager: Session, didErrorOccur error: Error) {
+        #if canImport(FirebaseCrashlytics)
+        Crashlytics.crashlytics().record(error: error)
+        #else
+        print("LibTorrent error: \(error)")
+        #endif
+    }
 }
 
 private extension TorrentService {
@@ -123,7 +150,7 @@ private extension TorrentService {
         // Pause the core, so it will not deadlock app on making first snapshots
         session.pause()
         torrents = session.torrentsMap.mapValues { torrent in
-            torrent.prepareToAdd(into: self)
+            _ = torrent.prepareToAdd(into: self)
             return torrent
         }
         // After initialization is done we could resume core
@@ -162,27 +189,47 @@ private extension TorrentService {
 }
 
 private extension TorrentHandle {
-    func prepareToAdd(into torrentServide: TorrentService) {
+    func prepareToAdd(into torrentService: TorrentService) -> TorrentHandle.Snapshot {
         updateSnapshot()
+        let initialSnapshot = snapshot
+        observableSnapshot.update()
 
+        let snapshotQueue = DispatchQueue(label: "com.xitrix.iTorrent.snapshot-update", qos: .userInitiated)
         disposeBag.bind {
             __unthrottledUpdatePublisher
                 .throttle(for: .seconds(0.1), scheduler: .main, latest: true)
-                .receive(on: DispatchQueue.global(qos: .userInitiated))
-                .sink { [weak self, weak torrentServide] in
-                    guard let self, let torrentServide else { return }
+                .receive(on: snapshotQueue)
+                .sink { [weak self, weak torrentService] in
+                    guard let self, let torrentService else { return }
 
                     _ = metadata // trigger to generate
                     let oldSnapshot = snapshot
                     updateSnapshot()
+                    // Apply automatic pause before publishing completion, so
+                    // background shutdown and Live Activities see the final state.
+                    if PreferencesStorage.shared.stopSeedingOnFinish,
+                       snapshot.didFinishDownloading(from: oldSnapshot)
+                    {
+                        pause()
+                        updateSnapshot()
+                    }
+                    let preparedSnapshot = snapshot
                     let updateModel = TorrentService.TorrentUpdateModel(oldSnapshot: oldSnapshot, handle: self)
 
                     Task { @MainActor in
-                        torrentServide.updateNotifier.send(updateModel)
+                        // Observation reads and writes must share the UI executor.
+                        // In particular, URL/String values cannot be replaced while
+                        // a details view is reading them on the main thread.
+                        self.observableSnapshot.update(with: preparedSnapshot)
+                        if !oldSnapshot.hasMetadata, preparedSnapshot.hasMetadata {
+                            torrentService.autoAddTrackers(to: self)
+                        }
+                        torrentService.updateNotifier.send(updateModel)
                         self.__updatePublisher.send(updateModel)
                     }
                 }
         }
+        return initialSnapshot
     }
 }
 

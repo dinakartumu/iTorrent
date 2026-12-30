@@ -47,17 +47,18 @@ private extension RssDetailsViewController {
 
     func binding() {
         disposeBag.bind {
-            viewModel.$title.uiSink { [unowned self] text in
-                title = text
+            viewModel.$title.uiSink { [weak self] text in
+                self?.title = text
             }
-            viewModel.$downloadType.uiSink { [unowned self] downloadType in
+            viewModel.$downloadType.uiSink { [weak self] downloadType in
+                guard let self else { return }
                 downloadButtonContainer.isHidden = downloadType == nil
                 downloadButton.setTitle(downloadType?.title, for: .normal)
                 downloadButton.isEnabled = downloadType != .added
                 view.layoutSubviews()
             }
             downloadButton.tapPublisher.sink { [unowned self] _ in
-                viewModel.download?()
+                viewModel.download?(.view(downloadButton))
             }
         }
     }
@@ -68,7 +69,13 @@ private extension RssDetailsViewController {
         if #available(iOS 26, visionOS 26, *) {
             downloadButtonContainer.effect = nil
             downloadButtonSeparator.isHidden = true
+#if !os(visionOS)
             downloadButton.configuration = .prominentGlass()
+
+            if #available(iOS 27.0, visionOS 27, *) {
+                webView.scrollView.topEdgeEffect.style = .photos
+            }
+#endif
 
             let interaction = UIScrollEdgeElementContainerInteraction()
             interaction.scrollView = webView.scrollView
@@ -143,7 +150,7 @@ private extension RssDetailsViewController {
             else { return .allow }
 
             Task { @MainActor in
-                if let torrentFile = await TorrentFile(remote: url) {
+                if let torrentFile = try? await TorrentFile.download(from: url) {
                     TorrentAddViewModel.present(with: torrentFile, from: parent)
                 } else if let magnet = MagnetURI(with: url) {
                     let alert = UIAlertController(title: %"list.add.magnet.title", message: nil, preferredStyle: .alert)

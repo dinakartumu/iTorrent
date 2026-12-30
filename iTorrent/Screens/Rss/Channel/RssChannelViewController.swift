@@ -12,7 +12,7 @@ class RssChannelViewController<VM: RssChannelViewModel>: BaseCollectionViewContr
     private let actionsButton: UIBarButtonItem
 
     required init(viewModel: VM) {
-        actionsButton = UIBarButtonItem(title: "Actions", image: .systemEllipsis)
+        actionsButton = UIBarButtonItem(title: %"details.actions", image: .systemEllipsis)
         super.init(viewModel: viewModel)
     }
 
@@ -84,8 +84,8 @@ private extension RssChannelViewController {
 
     func binding() {
         disposeBag.bind {
-            viewModel.$title.sink { [unowned self] text in
-                title = text
+            viewModel.$title.uiSink { [weak self] text in
+                self?.title = text
             }
         }
 

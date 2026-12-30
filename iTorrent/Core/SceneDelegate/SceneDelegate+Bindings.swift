@@ -10,15 +10,14 @@ import UIKit
 
 extension SceneDelegate {
     var tintColorBind: AnyCancellable {
-        PreferencesStorage.shared.$tintColor.sink { [unowned self] color in
-            window?.tintColor = color
+        PreferencesStorage.shared.$tintColor.uiSink { [weak self] color in
+            self?.window?.tintColor = color
         }
     }
 
     var appAppearanceBind: AnyCancellable {
-        PreferencesStorage.shared.$appAppearance.sink { [unowned self] appearance in
-            guard let window else { return }
-            window.overrideUserInterfaceStyle = appearance
+        PreferencesStorage.shared.$appAppearance.uiSink { [weak self] appearance in
+            self?.window?.overrideUserInterfaceStyle = appearance
         }
     }
 
@@ -26,7 +25,7 @@ extension SceneDelegate {
         Publishers.CombineLatest(PreferencesStorage.shared.$backgroundMode, PreferencesStorage.shared.$isBackgroundDownloadEnabled)
             .sink { mode, isBackgroundDownloadEnabled in
                 guard isBackgroundDownloadEnabled else { return }
-                Task {
+                Task { @MainActor in
                     // If fail set audio as unfailable mode
                     if await !BackgroundService.shared.applyMode(mode) {
                         PreferencesStorage.shared.backgroundMode = .audio

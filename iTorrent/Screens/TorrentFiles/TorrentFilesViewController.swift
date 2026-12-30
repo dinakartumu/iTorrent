@@ -6,9 +6,11 @@
 //
 
 import AVKit
+import Combine
 import MvvmFoundation
 import QuickLook
 import UIKit
+import UniformTypeIdentifiers
 
 class TorrentFilesViewController<VM: TorrentFilesViewModel>: BaseViewController<VM> {
     @IBOutlet private var collectionView: UICollectionView!
@@ -33,6 +35,10 @@ class TorrentFilesViewController<VM: TorrentFilesViewModel>: BaseViewController<
 
         collectionView.allowsMultipleSelectionDuringEditing = true
         navigationItem.trailingItemGroups = [.fixedGroup(items: [editButtonItem])]
+
+        if #available(iOS 27.0, visionOS 27, *) {
+            collectionView.topEdgeEffect.style = .photos
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -78,7 +84,7 @@ private extension TorrentFilesViewController {
         }
 
         let shareAction = UIAction(title: %"common.share", image: .init(systemName: "square.and.arrow.up")) { [unowned self] _ in
-            viewModel.shareSelected(collectionView.indexPathsForSelectedItems ?? [])
+            shareSelectedItems()
         }
 
         var menuElements: [UIMenuElement] = []
@@ -101,6 +107,16 @@ private extension TorrentFilesViewController {
         moreMenuButton.menu = menu
         moreMenuButton.primaryAction = nil
         moreMenuButton.image = .systemEllipsis
+    }
+
+    func shareSelectedItems() {
+        let urls = viewModel.shareURLs(for: collectionView.indexPathsForSelectedItems ?? [])
+        guard !urls.isEmpty else { return }
+
+        let controller = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+        controller.popoverPresentationController?.barButtonItem = moreMenuButton
+        controller.popoverPresentationController?.permittedArrowDirections = .any
+        present(controller, animated: true)
     }
 }
 
@@ -128,6 +144,27 @@ private extension TorrentFilesViewController {
             default:
                 return UICollectionViewCell()
             }
+        }
+
+        func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint) -> UIContextMenuConfiguration? {
+            guard indexPaths.count == 1 else { return nil }
+            let node = parent.viewModel.node(at: indexPaths[0].item)
+            guard let node = node as? FileNode,
+                  let startIndex = parent.viewModel.filesForPreviewUnfiltered.firstIndex(where: { $0.index == node.index })
+            else { return nil }
+
+            let path = parent.viewModel.filesForPreviewUnfiltered[startIndex].path
+            let url = parent.viewModel.downloadPath.appending(path: path)
+
+            guard VLCPlayerViewModel.canOpenInVLCSync(url) != nil else { return nil }
+
+            return .init(actionProvider: { elements in
+                UIMenu(children: [
+                    UIAction(title: %"details.files.openVlcMediaPlayer") { [unowned self] _ in
+                        parent.vlcPlayerAction(url: url, index: node.index)
+                    }
+                ])
+            })
         }
 
         func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
@@ -171,27 +208,59 @@ private extension TorrentFilesViewController {
         let path = viewModel.filesForPreview[startIndex].path
         let url = viewModel.downloadPath.appending(path: path)
 
-        Task {
+        if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+            previewAction(start: startIndex)
+            return
+        }
+
+        Task { [weak self, weak cell] in
+            let filePlayable = await Self.checkFilePlayable(url: url)
+            let fileVLCPlayable = await VLCPlayerViewModel.canOpenInVLC(url, timeoutMilliseconds: 300) != nil
+            guard let self, viewIfLoaded?.window != nil else { return }
+
             // Allow to choose be
-            guard await checkFilePlayable(url: url) else {
-                previewAction(start: startIndex)
+            guard filePlayable && fileVLCPlayable else {
+                if filePlayable {
+                    playerAction(url: url)
+                    return
+                }
+
+                if fileVLCPlayable {
+                    vlcPlayerAction(url: url, index: fileIndex)
+                    return
+                }
+
+                previewAction(fileIndex: fileIndex)
                 return
             }
 
             let alert = UIAlertController(title: %"details.files.previewMode", message: nil, preferredStyle: .actionSheet)
-            alert.addAction(.init(title: %"details.files.quickLookPreview", style: .default) { [self] _ in
-                previewAction(start: startIndex)
+            alert.addAction(.init(title: %"details.files.quickLookPreview", style: .default) { [weak self] _ in
+                self?.previewAction(fileIndex: fileIndex)
             })
-            alert.addAction(.init(title: %"details.files.mediaPlayerPreview", style: .default) { [self] _ in
-                playerAction(start: startIndex)
-            })
+            if filePlayable {
+                alert.addAction(.init(title: %"details.files.mediaPlayerPreview", style: .default) { [weak self] _ in
+                    self?.playerAction(url: url)
+                })
+            }
+            if fileVLCPlayable {
+                alert.addAction(.init(title: %"details.files.vlcMediaPlayerPreview", style: .default) { [weak self] _ in
+                    self?.vlcPlayerAction(url: url, index: fileIndex)
+                })
+            }
             alert.addAction(.init(title: %"common.cancel", style: .cancel))
 
-            alert.popoverPresentationController?.sourceView = cell
-            alert.popoverPresentationController?.sourceRect = cell.bounds
+            let anchor: UIView = if let cell, cell.window != nil { cell } else { view }
+            alert.popoverPresentationController?.sourceView = anchor
+            alert.popoverPresentationController?.sourceRect = anchor.bounds
 
             present(alert, animated: true)
         }
+    }
+
+    func previewAction(fileIndex: Int) {
+        guard let index = viewModel.filesForPreview.firstIndex(where: { $0.index == fileIndex }) else { return }
+        previewAction(start: index)
     }
 
     func previewAction(start startIndex: Int) {
@@ -201,14 +270,12 @@ private extension TorrentFilesViewController {
         present(vc, animated: true)
     }
 
-    func playerAction(start startIndex: Int) {
+    func playerAction(url: URL) {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, options: [])
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {}
 
-        let path = viewModel.filesForPreview[startIndex].path
-        let url = viewModel.downloadPath.appending(path: path)
         let player = AVPlayer(url: url)
         let playerController = AVPlayerViewController.resolve()
         playerController.canStartPictureInPictureAutomaticallyFromInline = true
@@ -234,15 +301,19 @@ private extension TorrentFilesViewController {
         present(playerController, animated: true)
     }
 
-    func checkFilePlayable(url: URL) async -> Bool {
-        let disposeBag = DisposeBag()
-        let player = AVPlayer(url: url)
+    func vlcPlayerAction(url: URL, index: Int) {
+        viewModel.navigate(to: VLCPlayerViewModel.self, with: .init(url: url, torrentPair: (viewModel.torrentHandle, index)), by: .present(wrapInNavigation: true, from: nil, style: .fullScreen))
+    }
 
-        return await withCheckedContinuation { continuation in
-            player.currentItem?.publisher(for: \.status).sink { status in
-                guard status != .unknown else { return }
-                continuation.resume(returning: status == .readyToPlay)
-            }.store(in: disposeBag)
+    static func checkFilePlayable(url: URL) async -> Bool {
+        let player = AVPlayer(url: url)
+        guard let item = player.currentItem else { return false }
+        defer { withExtendedLifetime(player) {} }
+        let resolvedStatuses = item.publisher(for: \.status, options: [.initial, .new])
+            .filter { $0 != .unknown }
+        for await status in resolvedStatuses.values {
+            return status == .readyToPlay
         }
+        return false
     }
 }

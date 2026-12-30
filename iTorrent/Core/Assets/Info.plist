@@ -38,6 +38,12 @@
 	</array>
 	<key>GADApplicationIdentifier</key>
 	<string>ca-app-pub-1735670339238689~3481137240</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_googlecast._tcp</string>
+	</array>
 	<key>NSLocationDefaultAccuracyReduced</key>
 	<true/>
 	<key>SKAdNetworkItems</key>

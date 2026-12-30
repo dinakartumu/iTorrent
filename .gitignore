@@ -5,3 +5,4 @@ GenerateAltStoreJson
 AltStoreSource.json
 Pods/
 Podfile.lock
+__pycache__/

@@ -68,6 +68,15 @@ extension TorrentHandle {
 }
 
 extension TorrentHandle.Snapshot {
+    func didFinishDownloading(from previousSnapshot: TorrentHandle.Snapshot) -> Bool {
+        // Restoring saved progress during startup is not a new completion.
+        previousSnapshot.state != .checkingFiles &&
+            previousSnapshot.state != .checkingResumeData &&
+            previousSnapshot.friendlyState != .paused &&
+            previousSnapshot.progressWanted < 1 &&
+            progressWanted >= 1
+    }
+
     var friendlyState: TorrentHandle.State {
         if isStorageMissing {
             return .storageError
@@ -93,7 +102,7 @@ extension TorrentHandle.Snapshot {
     }
 
     var canPause: Bool {
-        !isPaused
+        !isPaused && state != .checkingResumeData
     }
 }
 
@@ -144,16 +153,19 @@ extension TorrentHandle {
         let url = TorrentService.metadataPath.appendingPathComponent("\(hash).tmeta", isDirectory: false)
         if FileManager.default.fileExists(atPath: url.path()),
            let data = try? Data(contentsOf: url),
-           let meta = try? JSONDecoder().decode(Metadata.self, from: data)
+           let decodedMetadata = try? JSONDecoder().decode(Metadata.self, from: data)
         {
+            let meta = TorrentMigration.recoverDateAdded(
+                in: decodedMetadata,
+                from: snapshot.addedDate,
+                at: url
+            )
             _metadata = meta
             return meta
         }
 
-        let meta = Metadata()
-        if let data = try? JSONEncoder().encode(meta) {
-            try? data.write(to: url)
-        }
+        let meta = Metadata(dateAdded: snapshot.addedDate ?? .init())
+        persistMetadata(meta, at: url)
 
         _metadata = meta
         return meta
@@ -163,6 +175,11 @@ extension TorrentHandle {
         let hash = snapshot.infoHashes.best.hex
         let url = TorrentService.metadataPath.appendingPathComponent("\(hash).tmeta", isDirectory: false)
         try? FileManager.default.removeItem(at: url)
+    }
+
+    private func persistMetadata(_ metadata: Metadata, at url: URL) {
+        guard let data = try? JSONEncoder().encode(metadata) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 }
 

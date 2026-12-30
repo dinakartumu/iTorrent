@@ -15,7 +15,8 @@ class TorrentMonitoringService {
 
     init() {
         disposeBag.bind {
-            torrentService.updateNotifier.sink { [unowned self] updateModel in
+            torrentService.updateNotifier.sink { [weak self] updateModel in
+                guard let self else { return }
                 checkDoneNotification(with: updateModel)
                 checkStorageAvailability(with: updateModel)
             }
@@ -37,15 +38,8 @@ private extension TorrentMonitoringService {
     func checkDoneNotification(with model: TorrentService.TorrentUpdateModel) {
         guard let handle = model.handle,
               PreferencesStorage.shared.isDownloadNotificationsEnabled,
-              model.oldSnapshot.state != .checkingFiles,
-              model.oldSnapshot.friendlyState != .paused,
-              model.oldSnapshot.progressWanted < 1,
-              handle.snapshot.progressWanted >= 1
+              handle.snapshot.didFinishDownloading(from: model.oldSnapshot)
         else { return }
-
-        if PreferencesStorage.shared.stopSeedingOnFinish {
-            handle.pause()
-        }
 
         let content = UNMutableNotificationContent()
 

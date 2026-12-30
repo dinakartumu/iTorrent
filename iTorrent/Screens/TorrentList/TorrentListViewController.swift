@@ -82,6 +82,12 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
 
         addButton.menu = UIMenu(title: %"list.add.title", children: [
             UIAction(title: %"list.add.files", image: .init(systemName: "doc.fill.badge.plus")) { [unowned self] _ in
+                if #available(iOS 26.0, visionOS 26.0, *) {
+                    documentPicker.preferredTransition = .zoom(sourceBarButtonItemProvider: { [unowned self] _ in
+                        addButton
+                    })
+                    documentPicker.modalPresentationStyle = .formSheet
+                }
                 present(documentPicker, animated: true)
             },
             UIAction(title: %"list.add.magnet", image: .init(resource: .icMagnet)) { [unowned self] _ in
@@ -111,8 +117,8 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
         Task {
             // Delay to show SearchBar on screen appear
             disposeBag.bind {
-                viewModel.$sections.uiSink { [unowned self] sections in
-                    collectionView.sections.send(sections)
+                viewModel.$sections.uiSink { [weak collectionView = self.collectionView] sections in
+                    collectionView?.sections.send(sections)
                 }
             }
         }
@@ -123,14 +129,12 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
         navigationItem.trailingItemGroups.append(.fixedGroup(items: [rssButton, sortButton]))
         toolbarItems = getToolBarItems
 
-        collectionView.contextMenuConfigurationForItemsAt = { [unowned self] indexPaths, _ in
-            guard indexPaths.count > 0 else { return nil }
+        collectionView.contextMenuConfigurationForItemsAt = { [weak self] indexPaths, _ in
+            guard let self else { return nil }
+            let handles = indexPaths.compactMap(torrentHandle(at:))
+            guard let torrentHandle = handles.first else { return nil }
 
-            if indexPaths.count == 1 {
-                guard let indexPath = indexPaths.first,
-                      let torrentHandle = (viewModel.sections[indexPath.section].items[indexPath.item] as? TorrentListItemViewModel)?.torrentHandle
-                else { return nil }
-
+            if handles.count == 1 {
                 return UIContextMenuConfiguration {
                     TorrentDetailsViewModel.resolveVC(with: torrentHandle)
                 } actionProvider: { _ in
@@ -140,8 +144,8 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
                     let pause = UIAction(title: %"details.pause", image: .init(systemName: "pause.fill"), attributes: torrentHandle.snapshot.canPause ? [] : .hidden, handler: { _ in
                         torrentHandle.pause()
                     })
-                    let delete = UIAction(title: %"common.delete", image: UIImage(systemName: "trash.fill"), attributes: .destructive) { [unowned self] _ in
-                        viewModel.removeTorrent(torrentHandle)
+                    let delete = UIAction(title: %"common.delete", image: UIImage(systemName: "trash.fill"), attributes: .destructive) { [weak self] _ in
+                        self?.viewModel.removeTorrent(torrentHandle)
                     }
 
                     return UIMenu(title: torrentHandle.snapshot.name, children: [
@@ -152,14 +156,13 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
                     ])
                 }
             } else {
-                let handles = indexPaths.compactMap { indexPath in (viewModel.sections[indexPath.section].items[indexPath.item] as? TorrentListItemViewModel)?.torrentHandle }
                 return UIContextMenuConfiguration {
                     nil
                 } actionProvider: { _ in
                     let start = UIAction(title: %"details.start", image: .init(systemName: "play.fill"), handler: { _ in
                         handles.forEach { $0.resume() }
                     })
-                    let pause = UIAction(title: %"details.pause", image: .init(systemName: "pause.fill"), handler: { _ in
+                    let pause = UIAction(title: %"details.pause", image: .init(systemName: "pause.fill"), attributes: handles.contains(where: { $0.snapshot.canPause }) ? [] : .hidden, handler: { _ in
                         handles.forEach { $0.pause() }
                     })
 //                    let delete = UIAction(title: %"common.delete", image: UIImage(systemName: "trash.fill"), attributes: .destructive) { [unowned self] _ in
@@ -176,10 +179,10 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
             }
         }
 
-        collectionView.willPerformPreviewActionForMenuWith = { [unowned self] _, animator in
-            animator.addCompletion { [self] in
+        collectionView.willPerformPreviewActionForMenuWith = { [weak self] _, animator in
+            animator.addCompletion { [weak self] in
                 if let preview = animator.previewViewController {
-                    viewModel.navigationService?()?.navigate(to: preview, by: .detail(asRoot: true))
+                    self?.viewModel.navigationService?()?.navigate(to: preview, by: .detail(asRoot: true))
                     if let nav = preview.navigationController as? SANavigationController,
                        nav.viewControllers.last == preview
                     {
@@ -187,6 +190,10 @@ class TorrentListViewController<VM: TorrentListViewModel>: BaseViewController<VM
                     }
                 }
             }
+        }
+
+        if #available(iOS 27.0, visionOS 27, *) {
+            collectionView.topEdgeEffect.style = .photos
         }
     }
 
@@ -241,7 +248,7 @@ private extension TorrentListViewController {
         searchVC.showsSearchResultsController = false
         searchVC.searchBar.placeholder = %"common.search"
 
-        searchVC.searchBar.scopeButtonTitles = ["Torrents", "RSS"]
+        searchVC.searchBar.scopeButtonTitles = [%"list.search.scope.torrents", "RSS"]
         searchVC.scopeBarActivation = .onSearchActivation
 
         navigationItem.searchController = searchVC
@@ -270,13 +277,18 @@ private extension TorrentListViewController {
 
 // MARK: - Binding
 private extension TorrentListViewController {
+    func torrentHandle(at indexPath: IndexPath) -> TorrentHandle? {
+        (collectionView.diffDataSource.itemIdentifier(for: indexPath)?.viewModel as? TorrentListItemViewModel)?.torrentHandle
+    }
+
     func binding() {
         disposeBag.bind {
             searchVC.isActivePublisher.sink { [unowned self] isActive in
                 viewModel.searchPresented = isActive
             }
 
-            viewModel.$filterButtons.removeDuplicates().sink { [unowned self] buttons in
+            viewModel.$filterButtons.removeDuplicates().uiSink { [weak self] buttons in
+                guard let self else { return }
                 tagsView.titles = buttons
                 guard let filter = viewModel.filter else {
                     tagsView.selectedTagIndex = 0
@@ -289,24 +301,27 @@ private extension TorrentListViewController {
                 viewModel.filter = index <= 0 ? nil : TorrentHandle.State.filterArray[index - 1]
             }
 
-            viewModel.isGroupedByState.removeDuplicates().uiSink { [unowned self] value in
+            viewModel.isGroupedByState.removeDuplicates().uiSink { [weak self] value in
+                guard let self else { return }
                 navigationItem.setBottomPalette(value ? nil : tagsView)
             }
 
-            viewModel.$hasRssNews.uiSink { [unowned self] rssHasNews in
+            viewModel.$hasRssNews.uiSink { [weak self] rssHasNews in
+                guard let self else { return }
                 let rssHasNewsImage: UIImage?
                 if #available(iOS 26, *) {
                     rssHasNewsImage = .icRssNew.applyingSymbolConfiguration(.init(paletteColors: [.label, .systemRed]))
                 } else {
                     rssHasNewsImage = .icRssNew.withRenderingMode(.alwaysOriginal)
                 }
-                rssButton.primaryAction = .init(title: %"rssfeed", image: rssHasNews ? rssHasNewsImage : .icRss, handler: { [unowned self] _ in
-                    viewModel.showRss()
+                rssButton.primaryAction = .init(title: %"rssfeed", image: rssHasNews ? rssHasNewsImage : .icRss, handler: { [weak self] _ in
+                    self?.viewModel.showRss()
                 })
             }
 
-            collectionView.$selectedIndexPaths.uiSink { [unowned self] indexPaths in
-                let torrentHandles = indexPaths.compactMap { (viewModel.sections[$0.section].items[$0.item] as? TorrentListItemViewModel)?.torrentHandle }
+            collectionView.$selectedIndexPaths.uiSink { [weak self] indexPaths in
+                guard let self else { return }
+                let torrentHandles = indexPaths.compactMap(torrentHandle(at:))
 
                 playButton.isEnabled = torrentHandles.contains(where: { $0.snapshot.isPaused })
                 pauseButton.isEnabled = torrentHandles.contains(where: { !$0.snapshot.isPaused })
@@ -314,20 +329,21 @@ private extension TorrentListViewController {
                 deleteButton.isEnabled = !torrentHandles.isEmpty
             }
 
-            preferencesButton.tapPublisher.uiSink { [unowned self] _ in
-                viewModel.preferencesAction()
+            preferencesButton.tapPublisher.uiSink { [weak self] _ in
+                self?.viewModel.preferencesAction()
             }
 
-            viewModel.sortingType.combineLatest(viewModel.sortingReverced, viewModel.isGroupedByState).uiSink { [unowned self] type, reverced, grouped in
-                updateSortingMenu(with: type, reverced: reverced, isGrouped: grouped)
+            viewModel.sortingType.combineLatest(viewModel.sortingReverced, viewModel.isGroupedByState).uiSink { [weak self] type, reverced, grouped in
+                self?.updateSortingMenu(with: type, reverced: reverced, isGrouped: grouped)
             }
 
-            searchVC.searchBar.selectedScopeButtonIndexDidChangePublisher.uiSink { [unowned self] scopeIndex in
-                searchVC.showsSearchResultsController = scopeIndex == 1
+            searchVC.searchBar.selectedScopeButtonIndexDidChangePublisher.uiSink { [weak self] scopeIndex in
+                self?.searchVC.showsSearchResultsController = scopeIndex == 1
             }
 
             if #available(iOS 17.0, *) {
-                viewModel.emptyContentType.uiSink { [unowned self] emptyType in
+                viewModel.emptyContentType.uiSink { [weak self] emptyType in
+                    guard let self else { return }
                     switch emptyType {
                     case .noData:
                         var config = UIContentUnavailableConfiguration.empty()
@@ -407,11 +423,12 @@ private extension TorrentListViewController {
         }
 
         alert.addAction(.init(title: %"common.cancel", style: .cancel))
-        alert.addAction(.init(title: %"common.ok", style: .default) { [unowned self] _ in
-            Task {
+        alert.addAction(.init(title: %"common.ok", style: .default) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
                 guard let text = alert.textFields?.first?.text,
                       let url = URL(string: text),
-                      let torrentFile = await TorrentFile(remote: url)
+                      ["http", "https"].contains(url.scheme?.lowercased())
                 else {
                     let alert = UIAlertController(title: %"common.error", message: %"list.add.url.error", preferredStyle: .alert)
                     alert.addAction(.init(title: %"common.close", style: .cancel))
@@ -419,7 +436,12 @@ private extension TorrentListViewController {
                     return
                 }
 
-                TorrentAddViewModel.present(with: torrentFile, from: self)
+                do {
+                    let torrentFile = try await TorrentFile.download(from: url)
+                    TorrentAddViewModel.present(with: torrentFile, from: self)
+                } catch {
+                    presentRemoteTorrentDownloadError(error, url: url)
+                }
             }
         }, isPrimary: true)
         return alert

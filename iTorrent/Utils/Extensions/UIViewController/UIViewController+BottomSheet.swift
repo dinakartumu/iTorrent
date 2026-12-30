@@ -11,6 +11,9 @@ import UIKit
 // MARK: Bottom Sheet
 public extension UIViewController {
     func applyBottomSheetDetents(with scrollView: UIScrollView? = nil, and extra: Double = 0, dismissInSeconds: Double? = nil, showGrabber: Bool = false, delegate: UISheetPresentationControllerDelegate? = nil) -> AnyCancellable? {
+#if os(visionOS)
+        return nil
+#else
         guard #available(iOS 15.0, *),
               let sheet = sheetPresentationController
         else { return nil }
@@ -46,20 +49,22 @@ public extension UIViewController {
 
         return scrollView.publisher(for: \.contentSize, options: .new)
             .removeDuplicates()
-            .sink { [unowned self, weak sheet] val in
+            .uiSink { [weak self, weak sheet] _ in
+                guard let self else { return }
                 UIView.performWithoutAnimation {
-                    view.layoutIfNeeded()
+                    self.view.layoutIfNeeded()
                 }
                 sheet?.animateChanges {
                     sheet?.invalidateDetents()
                 }
                 if let dismissInSeconds {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + dismissInSeconds) {
-                        guard let _ = sheet else { return }
-                        self.dismiss(animated: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + dismissInSeconds) { [weak self, weak sheet] in
+                        guard sheet != nil else { return }
+                        self?.dismiss(animated: true)
                     }
                 }
             }
+#endif
     }
 }
 

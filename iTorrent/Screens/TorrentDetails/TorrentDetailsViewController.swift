@@ -6,12 +6,11 @@
 //
 
 import Combine
+import Foundation
 import MvvmFoundation
 import SwiftUI
 
-class TorrentDetailsViewController<VM: TorrentDetailsViewModel>: BaseViewController<VM> {
-    @IBOutlet private var collectionView: MvvmCollectionView!
-
+class TorrentDetailsViewController<VM: TorrentDetailsViewModel>: BaseCollectionViewController<VM> {
     private let shareButton = UIBarButtonItem(title: %"common.share", image: .init(systemName: "square.and.arrow.up"))
     private let playButton = UIBarButtonItem()
     private let pauseButton = UIBarButtonItem()
@@ -26,39 +25,34 @@ class TorrentDetailsViewController<VM: TorrentDetailsViewModel>: BaseViewControl
         navigationItem.largeTitleDisplayMode = .never
 
         disposeBag.bind {
-            viewModel.dismissSignal.sink { [unowned self] _ in
+            viewModel.dismissSignal.uiSink { [weak self] _ in
+                guard let self else { return }
                 guard !((splitViewController as? BaseSplitViewController)?.showEmptyDetail() ?? false)
                 else { return }
 
                 pop(animated: true, sender: self)
             }
 
-            viewModel.$sections.sink { [unowned self] sections in
-                if collectionView.diffDataSource.snapshot().sectionIdentifiers.differs(from: sections) {
-                    collectionView.diffDataSource.applyModels(sections)
+            viewModel.shareAvailable.uiSink { [weak self] available in
+                self?.shareButton.isEnabled = available
+            }
+
+            viewModel.$canResume.uiSink { [weak self] canResume in
+                if #unavailable(iOS 26) {
+                    self?.playButton.isEnabled = canResume
                 }
             }
 
-            viewModel.shareAvailable.sink { [unowned self] available in
-                shareButton.isEnabled = available
-            }
-
-            viewModel.$canResume.sink { [unowned self] canResume in
+            viewModel.$canPause.uiSink { [weak self] canPause in
                 if #unavailable(iOS 26) {
-                    playButton.isEnabled = canResume
-                }
-            }
-
-            viewModel.$canPause.sink { [unowned self] canPause in
-                if #unavailable(iOS 26) {
-                    pauseButton.isEnabled = canPause
+                    self?.pauseButton.isEnabled = canPause
                 }
             }
 
             Publishers.CombineLatest(viewModel.$canResume, viewModel.$canPause)
                 .debounce(for: .milliseconds(1), scheduler: UIScheduler.shared)
-                .sink { [unowned self] _, _ in
-                    reloadToolbar()
+                .sink { [weak self] _, _ in
+                    self?.reloadToolbar()
                 }
         }
 
@@ -71,38 +65,24 @@ class TorrentDetailsViewController<VM: TorrentDetailsViewModel>: BaseViewControl
         })
 
         rehashButton.primaryAction = .init(title: %"details.rehash", image: .init(systemName: "arrow.clockwise"), handler: { [unowned self] _ in
-            viewModel.rehash()
+            viewModel.rehash(from: .barItem(rehashButton))
         })
 
         deleteButton.primaryAction = .init(title: %"common.delete", image: .init(systemName: "trash"), handler: { [unowned self] _ in
-            viewModel.removeTorrent()
+            viewModel.removeTorrent(from: .barItem(deleteButton))
         })
 
         shareButton.menu = .init(title: %"common.share", children: [
             UIAction(title: %"details.share.torrentFile", image: .init(systemName: "doc"), handler: { [unowned self] _ in
-                guard let path = viewModel.torrentFilePath
-                else { return }
-
-                let url = NSURL(fileURLWithPath: path, isDirectory: false)
-                let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                if vc.popoverPresentationController != nil {
-                    vc.popoverPresentationController?.barButtonItem = shareButton
-                    vc.popoverPresentationController?.permittedArrowDirections = .any
-                }
-                present(vc, animated: true)
+                shareTorrentFile()
             }),
             UIAction(title: %"details.share.magnet", image: .init(systemName: "link"), handler: { [unowned self] _ in
                 viewModel.shareMagnet()
             })
         ])
-        navigationItem.trailingItemGroups.append(.fixedGroup(items: [shareButton]))
+        navigationItem.trailingItemGroups = [.fixedGroup(items: [shareButton])]
 
         reloadToolbar()
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        smoothlyDeselectRows(in: collectionView)
     }
 }
 
@@ -126,6 +106,61 @@ extension Array where Element == MvvmCollectionSectionModel {
 }
 
 private extension TorrentDetailsViewController {
+    func shareTorrentFile() {
+        guard let sourcePath = viewModel.torrentFilePath else { return }
+
+        var temporaryDirectory: URL?
+        do {
+            let fileManager = FileManager.default
+            let shareDirectory = fileManager.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            temporaryDirectory = shareDirectory
+            try fileManager.createDirectory(at: shareDirectory, withIntermediateDirectories: true)
+
+            let fileName = sanitizedTorrentFileName(from: viewModel.title)
+            let shareURL = shareDirectory.appendingPathComponent(fileName, isDirectory: false)
+            try fileManager.copyItem(at: URL(fileURLWithPath: sourcePath), to: shareURL)
+
+            let controller = UIActivityViewController(activityItems: [shareURL], applicationActivities: nil)
+            controller.completionWithItemsHandler = { _, _, _, _ in
+                try? fileManager.removeItem(at: shareDirectory)
+            }
+            controller.popoverPresentationController?.barButtonItem = shareButton
+            controller.popoverPresentationController?.permittedArrowDirections = .any
+            present(controller, animated: true)
+        } catch {
+            if let temporaryDirectory {
+                try? FileManager.default.removeItem(at: temporaryDirectory)
+            }
+            let alert = UIAlertController(title: %"common.error", message: error.localizedDescription, preferredStyle: .alert)
+            alert.addAction(.init(title: %"common.close", style: .cancel))
+            present(alert, animated: true)
+        }
+    }
+
+    func sanitizedTorrentFileName(from torrentName: String) -> String {
+        var name = torrentName
+        if name.lowercased().hasSuffix(".torrent") {
+            name.removeLast(".torrent".count)
+        }
+
+        let forbiddenCharacters = CharacterSet(charactersIn: "/\\?%*|\"<>:")
+            .union(.controlCharacters)
+            .union(.newlines)
+        name = name.components(separatedBy: forbiddenCharacters).joined(separator: "_")
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: ".")))
+
+        while name.utf8.count > 200 {
+            name.removeLast()
+        }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines.union(.init(charactersIn: ".")))
+        if name.isEmpty {
+            name = "Torrent"
+        }
+
+        return name + ".torrent"
+    }
+
     var fixedSpacing: UIBarButtonItem {
         let item = UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
         item.width = 44
